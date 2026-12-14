@@ -39,7 +39,7 @@ internal static class BeisenJson
         try
         {
             using var doc = JsonDocument.Parse(body);
-            ok = LocateArray(doc.RootElement).ValueKind == JsonValueKind.Array;
+            ok = LocateArray(doc.RootElement).ValueKind == JsonValueKind.Array || IsDeclaredEmpty(doc.RootElement);
         }
         catch (JsonException)
         {
@@ -47,6 +47,29 @@ internal static class BeisenJson
         }
         if (!ok)
             throw new InvalidOperationException($"{api} 响应缺少数据数组（data 为 null 或缺失），本轮中止以免少拉人：{Truncate(body, 800)}");
+    }
+
+    /// <summary>
+    /// 北森明确声明「这段时间没有数据」：total 为 0 且 data 为 null 或缺失。
+    /// 生产实测（2026-12-14）空时间分片的真实响应：
+    /// {"scrollId":"","isLastData":true,"total":0,"data":null,"code":"200","message":null}。
+    /// 只认 total=0 这个明确声明；没有 total、或 total&gt;0 却没有数据，仍按异常处理。
+    /// </summary>
+    private static bool IsDeclaredEmpty(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return false;
+        foreach (var dataKey in new[] { "data", "Data" })
+            if (root.TryGetProperty(dataKey, out var d) && d.ValueKind != JsonValueKind.Null)
+                return false; // data 存在但既不是数组也不是 null（如对象）：不算声明为空
+        foreach (var key in new[] { "total", "Total" })
+            if (root.TryGetProperty(key, out var t))
+                return t.ValueKind switch
+                {
+                    JsonValueKind.Number => t.TryGetInt64(out var n) && n == 0,
+                    JsonValueKind.String => t.GetString()?.Trim() == "0",
+                    _ => false,
+                };
+        return false;
     }
 
     /// <summary>不成功时抛异常（带 HTTP 状态与截断的响应），让本轮同步失败而不是带着残缺数据继续。</summary>
