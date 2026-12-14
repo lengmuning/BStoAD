@@ -13,6 +13,16 @@ public sealed class CommandContext
     public string[] OnlyEmployeeIds { get; init; } = Array.Empty<string>();
     public string[] ProbeUserIds { get; init; } = Array.Empty<string>();
 
+    /// <summary>各命令允许的参数（--help 任何命令都可用）。</summary>
+    private static readonly Dictionary<CommandKind, string[]> AllowedOptions = new()
+    {
+        [CommandKind.Sync] = new[] { "--apply", "--full", "--orgs-only", "--users-only", "--leavers-only", "--only" },
+        [CommandKind.Listen] = new[] { "--apply", "--only" },
+        [CommandKind.MatchAd] = new[] { "--apply" },
+        [CommandKind.MigrateMarker] = new[] { "--apply" },
+        [CommandKind.ProbeEmployee] = new[] { "--user-id" },
+    };
+
     public static CommandContext Parse(string[] args)
     {
         var cmd = CommandKind.Sync;
@@ -23,42 +33,73 @@ public sealed class CommandContext
         var leaversOnly = false;
         var only = new List<string>();
         var probeIds = new List<string>();
+        var used = new List<string>();
+        string? cmdName = null;
+
+        void SetCommand(CommandKind kind, string name)
+        {
+            if (cmdName != null && cmdName != name)
+            {
+                Console.Error.WriteLine($"错误: 只能指定一个命令，同时出现了「{cmdName}」和「{name}」");
+                Environment.Exit(2);
+            }
+            cmd = kind;
+            cmdName = name;
+        }
 
         for (int i = 0; i < args.Length; i++)
         {
             var a = args[i];
             switch (a)
             {
-                case "sync": cmd = CommandKind.Sync; break;
-                case "match-ad": cmd = CommandKind.MatchAd; break;
-                case "migrate-marker": cmd = CommandKind.MigrateMarker; break;
-                case "init-config": cmd = CommandKind.InitConfig; break;
-                case "protect-config": cmd = CommandKind.ProtectConfig; break;
-                case "gui": cmd = CommandKind.Gui; break;
-                case "test-alert": cmd = CommandKind.TestAlert; break;
-                case "listen": cmd = CommandKind.Listen; break;
-                case "probe-employee": cmd = CommandKind.ProbeEmployee; break;
+                case "sync": SetCommand(CommandKind.Sync, a); break;
+                case "match-ad": SetCommand(CommandKind.MatchAd, a); break;
+                case "migrate-marker": SetCommand(CommandKind.MigrateMarker, a); break;
+                case "init-config": SetCommand(CommandKind.InitConfig, a); break;
+                case "protect-config": SetCommand(CommandKind.ProtectConfig, a); break;
+                case "gui": SetCommand(CommandKind.Gui, a); break;
+                case "test-alert": SetCommand(CommandKind.TestAlert, a); break;
+                case "listen": SetCommand(CommandKind.Listen, a); break;
+                case "probe-employee": SetCommand(CommandKind.ProbeEmployee, a); break;
                 case "--user-id":
-                    if (i + 1 < args.Length)
-                        probeIds.AddRange(args[++i].Split(',',
-                            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                    used.Add(a);
+                    probeIds.AddRange(RequireList(args, ref i, a, "userId"));
                     break;
-                case "--apply": apply = true; break;
-                case "--full": full = true; break;
-                case "--orgs-only": orgsOnly = true; break;
-                case "--users-only": usersOnly = true; break;
-                case "--leavers-only": leaversOnly = true; break;
+                case "--apply": used.Add(a); apply = true; break;
+                case "--full": used.Add(a); full = true; break;
+                case "--orgs-only": used.Add(a); orgsOnly = true; break;
+                case "--users-only": used.Add(a); usersOnly = true; break;
+                case "--leavers-only": used.Add(a); leaversOnly = true; break;
                 case "--only":
-                    if (i + 1 < args.Length)
-                        only.AddRange(args[++i].Split(',',
-                            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                    used.Add(a);
+                    // 试点过滤是安全开关：漏填工号时必须报错，不能退化成全员写入
+                    only.AddRange(RequireList(args, ref i, a, "工号"));
                     break;
                 case "-h":
                 case "--help":
                     PrintHelp();
                     Environment.Exit(0);
                     break;
+                default:
+                    // 未知参数一律拒绝：--only=100、--Only、--onyl 之类若被静默忽略，试点会退化成全员写入
+                    var hint = a.StartsWith("--only=", StringComparison.OrdinalIgnoreCase) ? "（请用空格分隔：--only 工号）"
+                             : a.StartsWith("--user-id=", StringComparison.OrdinalIgnoreCase) ? "（请用空格分隔：--user-id userId）"
+                             : "（参数区分大小写，可用 --help 查看）";
+                    Console.Error.WriteLine($"错误: 不认识的参数「{a}」{hint}");
+                    Environment.Exit(2);
+                    break;
             }
+        }
+
+        // 每个命令只接受自己的参数：别的命令的参数若被静默忽略，同样会让试点退化成全员写入
+        // （例如 sync --apply --full --user-id 100：--user-id 只属于 probe-employee）
+        if (!AllowedOptions.TryGetValue(cmd, out var allowed)) allowed = Array.Empty<string>();
+        foreach (var opt in used.Distinct())
+        {
+            if (allowed.Contains(opt)) continue;
+            Console.Error.WriteLine($"错误: 「{cmdName ?? "sync"}」命令不支持参数 {opt}" +
+                                    (allowed.Length > 0 ? $"（可用：{string.Join(" ", allowed)}）" : "（该命令不带参数）"));
+            Environment.Exit(2);
         }
 
         if (orgsOnly && usersOnly)
@@ -78,6 +119,22 @@ public sealed class CommandContext
             OnlyEmployeeIds = only.ToArray(),
             ProbeUserIds = probeIds.ToArray(),
         };
+    }
+
+    /// <summary>读取参数后面的逗号分隔列表；缺值、值以 -- 开头或列表为空时报错退出（退出码 2）。</summary>
+    private static string[] RequireList(string[] args, ref int i, string option, string what)
+    {
+        var next = i + 1 < args.Length ? args[i + 1] : null;
+        var items = next == null || next.StartsWith("--", StringComparison.Ordinal)
+            ? Array.Empty<string>()
+            : next.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (items.Length == 0)
+        {
+            Console.Error.WriteLine($"错误: {option} 后面必须跟{what}（多个用逗号分隔），例如 {option} 12345,67890");
+            Environment.Exit(2);
+        }
+        i++;
+        return items;
     }
 
     public static void PrintHelp()

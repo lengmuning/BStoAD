@@ -25,8 +25,8 @@ public sealed class OrgPathBuilder
             chain.Add(org);
             current = org.ParentOrgId ?? "";
         }
-        chain.Reverse();
 
+        // chain 是「本部门 → 上级 → … → 顶层」，正好是 DN 的书写顺序（叶子在前）：OU=子,OU=父,…,BaseOu
         var sb = new StringBuilder();
         foreach (var org in chain)
             sb.Append("OU=").Append(EscapeRdn(org.Name)).Append(',');

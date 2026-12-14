@@ -123,9 +123,8 @@ public sealed class AdProvisioner : IAdProvisioner
         var result = new List<AdOuSnapshot>();
         try
         {
-            var req = new SearchRequest(baseOu, "(objectClass=organizationalUnit)", SearchScope.Subtree, OuAttrs);
-            var resp = (SearchResponse)conn.SendRequest(req);
-            foreach (SearchResultEntry e in resp.Entries) result.Add(ToOuSnapshot(e));
+            foreach (var e in PagedSearch(conn, baseOu, "(objectClass=organizationalUnit)", SearchScope.Subtree, OuAttrs))
+                result.Add(ToOuSnapshot(e));
         }
         catch (DirectoryOperationException ex) when (ex.Response?.ResultCode == ResultCode.NoSuchObject)
         {
@@ -440,14 +439,36 @@ public sealed class AdProvisioner : IAdProvisioner
         }
     }
 
+    /// <summary>
+    /// 分页查询（RFC 2696）：AD 单次查询默认最多返回 1000 条（MaxPageSize），超出会报 SizeLimitExceeded，
+    /// 全量对账 / 列 OU 会因此整体失败。每页 500 条，直到服务端不再返回 cookie。
+    /// </summary>
+    private static List<SearchResultEntry> PagedSearch(LdapConnection conn, string baseDn, string filter,
+        SearchScope scope, string[] attrs)
+    {
+        const int pageSize = 500;
+        var entries = new List<SearchResultEntry>();
+        var page = new PageResultRequestControl(pageSize);
+        var req = new SearchRequest(baseDn, filter, scope, attrs);
+        req.Controls.Add(page);
+        while (true)
+        {
+            var resp = (SearchResponse)conn.SendRequest(req);
+            foreach (SearchResultEntry e in resp.Entries) entries.Add(e);
+            var cookie = resp.Controls.OfType<PageResultResponseControl>().FirstOrDefault()?.Cookie;
+            if (cookie == null || cookie.Length == 0) break;
+            page.Cookie = cookie;
+        }
+        return entries;
+    }
+
     private IReadOnlyList<AdUserSnapshot> SearchMany(LdapConnection conn, string baseDn, string filter, SearchScope scope)
     {
         var result = new List<AdUserSnapshot>();
         try
         {
-            var req = new SearchRequest(baseDn, filter, scope, UserAttrs);
-            var resp = (SearchResponse)conn.SendRequest(req);
-            foreach (SearchResultEntry e in resp.Entries) result.Add(ToSnapshot(e));
+            foreach (var e in PagedSearch(conn, baseDn, filter, scope, UserAttrs))
+                result.Add(ToSnapshot(e));
         }
         catch (DirectoryOperationException ex) when (ex.Response?.ResultCode == ResultCode.NoSuchObject)
         {

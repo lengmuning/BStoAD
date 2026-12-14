@@ -54,7 +54,8 @@ def failed_requests_since(unit, since_ts):
                              capture_output=True, text=True, timeout=20).stdout
     except FileNotFoundError:
         return 0
-    return sum(1 for line in out.splitlines() if 'request failed' in line)
+    # 只数回调的 'request failed; event not acknowledged'；拉取接口的 'feed request failed' 不是北森事件丢失
+    return sum(1 for line in out.splitlines() if line.startswith('request failed'))
 
 def collect_problems(last_run):
     """返回 {问题类型: 描述}。是否「有变化」按类型比较，描述里的次数、报错细节变化不触发重复告警。"""

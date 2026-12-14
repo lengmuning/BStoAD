@@ -4,6 +4,58 @@ namespace Bstoad.Beisen;
 
 internal static class BeisenJson
 {
+    /// <summary>
+    /// 北森业务是否成功：HTTP 2xx 且响应信封 code 为 200（或没有 code 字段）。
+    /// 北森参数 / 权限异常常返回 HTTP 200 + code "417"、data 为 null——不能当作「没有数据」，
+    /// 否则全量会少拉人，离职差集把这些人当离职禁用。
+    /// </summary>
+    public static bool IsBusinessSuccess(int httpStatus, string body)
+    {
+        if (httpStatus < 200 || httpStatus >= 300) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return true;
+            foreach (var key in new[] { "code", "Code" })
+                if (root.TryGetProperty(key, out var code))
+                    return code.ValueKind == JsonValueKind.Null || code.ToString() == "200";
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false; // 非 JSON：无法确认成功
+        }
+    }
+
+    /// <summary>
+    /// 每个分片 / 每一页都必须带有数据数组。data:[] 表示这段时间确实没有数据，正常；
+    /// data:null、{}、没有 data 字段都不能当作「没有数据」：全量时某一个分片这样返回，
+    /// 少掉的人数可能低于拉取量哨兵和差集熔断的阈值，那些人会被当成离职禁用。
+    /// </summary>
+    public static void EnsureDataArray(string api, string body)
+    {
+        bool ok;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            ok = LocateArray(doc.RootElement).ValueKind == JsonValueKind.Array;
+        }
+        catch (JsonException)
+        {
+            ok = false;
+        }
+        if (!ok)
+            throw new InvalidOperationException($"{api} 响应缺少数据数组（data 为 null 或缺失），本轮中止以免少拉人：{Truncate(body, 800)}");
+    }
+
+    /// <summary>不成功时抛异常（带 HTTP 状态与截断的响应），让本轮同步失败而不是带着残缺数据继续。</summary>
+    public static void EnsureBusinessSuccess(string api, int httpStatus, string body)
+    {
+        if (!IsBusinessSuccess(httpStatus, body))
+            throw new InvalidOperationException($"{api} HTTP {httpStatus}: {Truncate(body, 800)}");
+    }
+
     /// <summary>定位响应里的数据数组（信封候选：data/Data/result/...）。</summary>
     public static JsonElement LocateArray(JsonElement root)
     {

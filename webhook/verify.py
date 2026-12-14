@@ -1,6 +1,10 @@
 import os,base64,struct,subprocess,json,time,hashlib,urllib.request,urllib.parse,urllib.error,sqlite3
 for line in open('/etc/beisen-webhook.env'):
- k,v=line.strip().split('=',1); os.environ[k]=v
+ line=line.strip()
+ if not line or line.startswith('#') or '=' not in line: continue
+ k,v=line.split('=',1); v=v.strip()
+ if len(v)>=2 and v[0]==v[-1] and v[0] in '"\'': v=v[1:-1]
+ os.environ[k.strip()]=v
 key=base64.b64decode(os.environ['BEISEN_AES_KEY']+'=')
 host=os.environ.get('BEISEN_BIND','0.0.0.0'); host='127.0.0.1' if host=='0.0.0.0' else host
 def encrypt(msg):

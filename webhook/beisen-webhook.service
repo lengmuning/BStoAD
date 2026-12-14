@@ -1,6 +1,8 @@
 [Unit]
 Description=Beisen HR event receiver on 8600 (feed API on 8601)
-After=network.target
+# BEISEN_BIND 可能是固定 IP：等网络就绪再启动，避免开机时地址未分配导致 bind 失败
+After=network-online.target
+Wants=network-online.target
 [Service]
 Type=simple
 User=beisen-webhook

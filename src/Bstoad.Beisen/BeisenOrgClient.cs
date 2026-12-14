@@ -72,9 +72,8 @@ public sealed class BeisenOrgClient : IBeisenOrgClient
 
                 using var resp = await client.PostAsJsonAsync(url, body, ct);
                 var json = await resp.Content.ReadAsStringAsync(ct);
-                if (!resp.IsSuccessStatusCode)
-                    throw new InvalidOperationException(
-                        $"Organization/GetByTimeWindow {(int)resp.StatusCode}: {BeisenJson.Truncate(json, 800)}");
+                BeisenJson.EnsureBusinessSuccess("Organization/GetByTimeWindow", (int)resp.StatusCode, json);
+                BeisenJson.EnsureDataArray("Organization/GetByTimeWindow", json);
 
                 var (page, nextScrollId) = ParsePage(json);
 

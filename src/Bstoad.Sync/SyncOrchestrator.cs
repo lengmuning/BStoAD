@@ -209,7 +209,17 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
         if (fullPull)
         {
             var last = ReadLastFullPullCount();
-            if (last > 0 && emps.Count < last * _sync.MinPullRatioVsLastRun)
+            if (emps.Count == 0)
+            {
+                // 全量一个人都没拉到 = 数据源 / 权限 / 响应格式异常（北森返回 {}、null、空数组都会落到这里）。
+                // 首次运行没有上轮基线、纳管账号又不多时，熔断拦不住，差集会把全部纳管账号当离职禁用。
+                pullSuspect = true;
+                _logger.LogError("⚠️ 拉取量哨兵：全量拉取员工 0 条，疑似北森数据源/权限/响应格式异常——离职差集本轮拒绝执行");
+                result.Errors.Add("pull sentinel: full pull returned 0 employees");
+                result.AddEvent(SyncEventLevel.Critical, SyncEventCategory.PullSentinel, "pull", "员工拉取量",
+                    "全量拉取到 0 名员工，疑似北森数据、权限或响应格式异常，离职差集已拒绝执行（上轮基线未更新）");
+            }
+            else if (last > 0 && emps.Count < last * _sync.MinPullRatioVsLastRun)
             {
                 pullSuspect = true;
                 _logger.LogError("⚠️ 拉取量哨兵：本轮员工 {Now} 条 < 上轮 {Last} 条 × {Ratio:P0}，疑似北森数据源/权限异常——离职差集本轮拒绝执行",
@@ -831,6 +841,7 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                       || currentOu.EndsWith("," + _adOpt.LeaverOu, StringComparison.OrdinalIgnoreCase);
         var newDn = existing.Dn;
         var scenarioE = false;
+        Exception? leaverMoveError = null; // 离职账号移动失败（仅「移动失败仍禁用」开启时会继续往下走）
 
         if (inLeaverOu && !emp.IsLeaver && !string.Equals(currentOu, targetOu, StringComparison.OrdinalIgnoreCase))
         {
@@ -851,15 +862,15 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
             {
                 if (emp.IsLeaver && _sync.DisableLeaverEvenIfMoveFails)
                 {
-                    // 离职账号：移动失败不能连带禁用失败——禁用比归档位置更重要
+                    // 离职账号：移动失败不能连带禁用失败——禁用比归档位置更重要。
+                    // 这里只记下移动失败；「已在原位置禁用」要等下面禁用真正成功后再写，避免误报
                     try { newDn = _ad.MoveUser(existing.Dn, targetOu, attrs.EmployeeId); }
                     catch (Exception ex)
                     {
+                        leaverMoveError = ex;
                         result.Failures++;
                         result.Errors.Add($"leaver move {existing.Dn}: {ex.Message}");
-                        result.AddEvent(SyncEventLevel.Warning, SyncEventCategory.Failure, "move:" + emp.EmployeeId, emp.Name,
-                            $"离职账号移到离职 OU 失败，已在原位置禁用：{ex.Message}", existing.Dn);
-                        _logger.LogError(ex, "  离职账号移动失败，改为原位置禁用: {Dn}", existing.Dn);
+                        _logger.LogError(ex, "  离职账号移动失败，尝试在原位置禁用: {Dn}", existing.Dn);
                     }
                 }
                 else
@@ -867,12 +878,36 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                     newDn = _ad.MoveUser(existing.Dn, targetOu, attrs.EmployeeId);
                 }
             }
-            result.UsersMoved++;
+            if (leaverMoveError == null) result.UsersMoved++;
         }
         else
         {
             _logger.LogInformation("  [场景{Sc}/Update] {Dn}", scenarioHint, existing.Dn);
         }
+
+        // 离职账号：先禁用再更新属性——属性更新失败（常与移动失败同因，如权限）会抛出本方法，
+        // 排在后面的禁用就执行不到，账号仍启用（开启「移动失败仍禁用」时日志还会写着「已在原位置禁用」）。
+        // 能走到这里说明移动已成功、无需移动，或移动失败但开关允许原位禁用；开关关闭时移动失败已在上面抛出。
+        if (emp.IsLeaver && !existing.IsDisabled)
+        {
+            _logger.LogInformation("  [禁用] {Dn} 北森状态离职", newDn);
+            if (!_sync.DryRun)
+            {
+                try { _ad.DisableUser(newDn); }
+                catch (Exception ex) when (leaverMoveError != null)
+                {
+                    result.AddEvent(SyncEventLevel.Critical, SyncEventCategory.Failure, "move:" + emp.EmployeeId, emp.Name,
+                        $"离职账号移到离职 OU 失败（{leaverMoveError.Message}），原位置禁用也失败（{ex.Message}），账号仍处于启用状态，请立即人工禁用", existing.Dn);
+                    throw;
+                }
+            }
+            result.UsersDisabled++;
+        }
+        if (leaverMoveError != null)
+            result.AddEvent(SyncEventLevel.Warning, SyncEventCategory.Failure, "move:" + emp.EmployeeId, emp.Name,
+                existing.IsDisabled
+                    ? $"离职账号移到离职 OU 失败（账号本来已禁用）：{leaverMoveError.Message}"
+                    : $"离职账号移到离职 OU 失败，已在原位置禁用：{leaverMoveError.Message}", existing.Dn);
 
         // 只写有差异的属性；「更新」只统计真正改动过的账号（v1.3 起），可用于评估事件订阅是否漏掉变更
         var changed = _ad.UpdateUserAttributes(newDn, attrs, dryRun: _sync.DryRun);
@@ -883,13 +918,7 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                 _sync.DryRun ? "（干跑，未写入）" : "");
         }
 
-        if (emp.IsLeaver && !existing.IsDisabled)
-        {
-            _logger.LogInformation("  [禁用] {Dn} 北森状态离职", newDn);
-            if (!_sync.DryRun) _ad.DisableUser(newDn);
-            result.UsersDisabled++;
-        }
-        else if (scenarioE)
+        if (scenarioE)
         {
             _logger.LogWarning("  [保持原状] 场景 E 不自动改 userAccountControl，当前 disabled={D}", existing.IsDisabled);
         }
@@ -945,6 +974,7 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                 m.SamAccountName, m.EmployeeId, _adOpt.LeaverOu);
             if (!_sync.DryRun)
             {
+                Exception? moveError = null;
                 try
                 {
                     var newDn = m.Dn;
@@ -952,14 +982,14 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                     {
                         if (_sync.DisableLeaverEvenIfMoveFails)
                         {
+                            // 只记下移动失败；「已在原位置禁用」等禁用真正成功后再写
                             try { newDn = _ad.MoveUser(m.Dn, _adOpt.LeaverOu, m.EmployeeId); }
                             catch (Exception mex)
                             {
+                                moveError = mex;
                                 result.Failures++;
                                 result.Errors.Add($"leaver move {m.Dn}: {mex.Message}");
-                                result.AddEvent(SyncEventLevel.Warning, SyncEventCategory.Failure, "move:" + m.EmployeeId,
-                                    m.DisplayName ?? m.SamAccountName, $"移到离职 OU 失败，已在原位置禁用：{mex.Message}", m.Dn);
-                                _logger.LogError(mex, "差集移动失败，改为原位置禁用: {Dn}", m.Dn);
+                                _logger.LogError(mex, "差集移动失败，尝试在原位置禁用: {Dn}", m.Dn);
                             }
                         }
                         else
@@ -969,13 +999,21 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
                     }
                     if (!m.IsDisabled) _ad.DisableUser(newDn);
                     result.LeaversReconciled++;
+                    if (moveError != null)
+                        result.AddEvent(SyncEventLevel.Warning, SyncEventCategory.Failure, "move:" + m.EmployeeId,
+                            m.DisplayName ?? m.SamAccountName,
+                            m.IsDisabled ? $"移到离职 OU 失败（账号本来已禁用）：{moveError.Message}"
+                                         : $"移到离职 OU 失败，已在原位置禁用：{moveError.Message}", m.Dn);
                 }
                 catch (Exception ex)
                 {
                     result.Failures++;
                     result.Errors.Add($"leaver {m.Dn}: {ex.Message}");
-                    result.AddEvent(SyncEventLevel.Warning, SyncEventCategory.Failure, "leaver:" + m.EmployeeId,
-                        m.DisplayName ?? m.SamAccountName, $"离职处理失败，账号可能仍处于启用状态：{ex.Message}", m.Dn);
+                    result.AddEvent(moveError != null ? SyncEventLevel.Critical : SyncEventLevel.Warning,
+                        SyncEventCategory.Failure, "leaver:" + m.EmployeeId, m.DisplayName ?? m.SamAccountName,
+                        moveError != null
+                            ? $"移到离职 OU 失败（{moveError.Message}），原位置禁用也失败（{ex.Message}），账号仍处于启用状态，请立即人工禁用"
+                            : $"离职处理失败，账号可能仍处于启用状态：{ex.Message}", m.Dn);
                     _logger.LogError(ex, "差集处理失败: {Dn}", m.Dn);
                 }
             }
@@ -989,6 +1027,15 @@ public sealed class SyncOrchestrator : ISyncOrchestrator
         foreach (var u in _ad.ListManagedUsersUnder(_adOpt.LeaverOu))
         {
             if (u.IsDisabled) continue;
+            // 与差集同一条保护规则：特权账号（adminCount=1）与禁区账号永不自动禁用
+            if (AdProtection.IsProtected(u, _adOpt, out var why))
+            {
+                result.ProtectedSkipped++;
+                result.AddEvent(SyncEventLevel.Info, SyncEventCategory.Protected, u.EmployeeId ?? u.Dn,
+                    u.DisplayName ?? u.SamAccountName, $"{why}，在离职 OU 中仍启用但不自动禁用，请人工处理", u.Dn);
+                _logger.LogWarning("  [保护] 离职 OU 兜底命中受保护账号 {Dn}（{Why}）→ 不动", u.Dn, why);
+                continue;
+            }
             _logger.LogInformation("  [离职OU兜底] {Sam}/{EmpId} 在离职 OU 但仍启用 → 禁用", u.SamAccountName, u.EmployeeId);
             if (!_sync.DryRun)
             {

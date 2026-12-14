@@ -92,9 +92,8 @@ public sealed class BeisenEmployeeClient : IBeisenEmployeeClient
 
                 using var resp = await client.PostAsJsonAsync(url, body, ct);
                 var json = await resp.Content.ReadAsStringAsync(ct);
-                if (!resp.IsSuccessStatusCode)
-                    throw new InvalidOperationException(
-                        $"Employee/GetByTimeWindow {(int)resp.StatusCode}: {BeisenJson.Truncate(json, 800)}");
+                BeisenJson.EnsureBusinessSuccess("Employee/GetByTimeWindow", (int)resp.StatusCode, json);
+                BeisenJson.EnsureDataArray("Employee/GetByTimeWindow", json);
 
                 var (page, nextScrollId) = ParsePage(json, _options.TitleFields);
 
@@ -145,10 +144,10 @@ public sealed class BeisenEmployeeClient : IBeisenEmployeeClient
         foreach (var chunk in ValidIds(userIds).Chunk(300)) // 两个接口都要求 ID 个数 ≤ 300
         {
             var basic = await PostByIdsAsync(_options.EmployeeBasicByIdsPath, chunk, _options.EmployeeBasicByIdsColumns, option: null, ct);
-            EnsureSuccess(_options.EmployeeBasicByIdsPath, basic.Status, basic.Body);
+            BeisenJson.EnsureBusinessSuccess(_options.EmployeeBasicByIdsPath, basic.Status, basic.Body);
             var service = await PostByIdsAsync(_options.EmployeeServiceByIdsPath, chunk, _options.EmployeeServiceByIdsColumns,
                 _options.EmployeeServiceByIdsOption, ct);
-            EnsureSuccess(_options.EmployeeServiceByIdsPath, service.Status, service.Body);
+            BeisenJson.EnsureBusinessSuccess(_options.EmployeeServiceByIdsPath, service.Status, service.Body);
             result.AddRange(ParsePage(MergeBasicAndService(basic.Body, service.Body), _options.TitleFields).Item1);
         }
         return result;
@@ -166,7 +165,7 @@ public sealed class BeisenEmployeeClient : IBeisenEmployeeClient
             new("任职记录", _options.EmployeeServiceByIdsPath, service.RequestBody, service.Status, service.Body),
         };
         IReadOnlyList<BeisenEmployee> employees = Array.Empty<BeisenEmployee>();
-        if (IsSuccess(basic.Status, basic.Body) && IsSuccess(service.Status, service.Body))
+        if (BeisenJson.IsBusinessSuccess(basic.Status, basic.Body) && BeisenJson.IsBusinessSuccess(service.Status, service.Body))
             employees = ParsePage(MergeBasicAndService(basic.Body, service.Body), _options.TitleFields).Item1;
         return new ByIdsProbeResult(calls, employees);
     }
@@ -195,27 +194,6 @@ public sealed class BeisenEmployeeClient : IBeisenEmployeeClient
         using var content = new StringContent(requestBody, System.Text.Encoding.UTF8, "application/json");
         using var resp = await client.PostAsync(url, content, ct);
         return (requestBody, (int)resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
-    }
-
-    /// <summary>HTTP 2xx 且北森响应信封 code 为 200（北森参数错误时信封 code 为 417 等）。</summary>
-    private static bool IsSuccess(int status, string body)
-    {
-        if (status < 200 || status >= 300) return false;
-        try
-        {
-            using var doc = JsonDocument.Parse(body);
-            return !doc.RootElement.TryGetProperty("code", out var code) || code.ToString() == "200";
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private static void EnsureSuccess(string path, int status, string body)
-    {
-        if (!IsSuccess(status, body))
-            throw new InvalidOperationException($"{path} HTTP {status}: {BeisenJson.Truncate(body, 800)}");
     }
 
     /// <summary>

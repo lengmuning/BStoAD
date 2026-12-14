@@ -181,6 +181,7 @@ public sealed class EventListenerWorker : BackgroundService
         var batchFailures = 0;
         var retryAt = DateTime.MinValue;
         var byIdFailures = 0;
+        var partialFailures = 0; // 本批「部分员工处理失败」的次数：重试有限次后放弃，交给每日全量
 
         bool UseById(PendingBatch b) =>
             byIdMode && !b.ForceWindow && !b.Sweep && b.HasEmpEvents && !b.HasOrgEvents && !b.UserIdsOverflow && b.UserIds.Count > 0;
@@ -207,7 +208,13 @@ public sealed class EventListenerWorker : BackgroundService
             // ---- 拉取 ----
             try
             {
-                if (cursor == null)
+                if (partialFailures > 0)
+                {
+                    // 本批正在「部分失败」重试：冻结批次，不并入新事件。否则新事件可能只处理一次，
+                    // 就随旧批次一起达到重试上限被确认跳过。新事件留在事件服务里，下一批完整重试。
+                    needDelay = true;
+                }
+                else if (cursor == null)
                 {
                     var st = await client.GetStatusAsync(ct);
                     cursor = st.MaxSeq;
@@ -261,7 +268,7 @@ public sealed class EventListenerWorker : BackgroundService
                     }
                 }
 
-                if (downSince != null)
+                if (downSince != null && partialFailures == 0) // 冻结期间没有真正发请求，不能据此判断已恢复
                 {
                     _logger.LogInformation("事件服务已恢复连接（中断约 {Min} 分钟）", (int)Math.Ceiling((DateTime.UtcNow - downSince.Value).TotalMinutes));
                     downSince = null;
@@ -294,6 +301,12 @@ public sealed class EventListenerWorker : BackgroundService
                 // 不是因为「安静了 settle」而是因为「等太久」被迫处理的时间窗批次：最近一段变更可能还查不到
                 var forcedEarly = !byId && pending.Count > 0 && startedUtc - pending.LastSeenUtc < windowSettle;
                 var outcome = await ProcessBatchAsync(pending, byId, lookback, orgCacheMaxAge, ct);
+                if (outcome == BatchOutcome.PartialFailure && ++partialFailures >= MaxPartialFailureAttempts)
+                {
+                    // 一直失败的多半是永久性问题（SAM 冲突、受保护、权限）：无限重试会卡住后面所有事件
+                    await ReportGaveUpAsync(pending, partialFailures, ct);
+                    outcome = BatchOutcome.Done;
+                }
                 if (outcome == BatchOutcome.Done)
                 {
                     if (pending.Count > 0)
@@ -305,6 +318,7 @@ public sealed class EventListenerWorker : BackgroundService
                         ? PendingBatch.SweepAfter(pending, startedUtc - TimeSpan.FromSeconds(_sync.TimeWindowSafetyOffsetSeconds))
                         : new PendingBatch();
                     batchFailures = 0;
+                    partialFailures = 0;
                     retryAt = DateTime.MinValue;
                     if (byId) byIdFailures = 0;
                 }
@@ -322,7 +336,11 @@ public sealed class EventListenerWorker : BackgroundService
                     batchFailures++;
                     var delay = TimeSpan.FromMinutes(Math.Min(30, 1 << Math.Min(batchFailures - 1, 5)));
                     retryAt = DateTime.UtcNow + delay;
-                    _logger.LogWarning("本批事件未处理成功（第 {N} 次），{Min} 分钟后重试；事件保留，不会丢失", batchFailures, delay.TotalMinutes);
+                    if (outcome == BatchOutcome.PartialFailure)
+                        _logger.LogWarning("本批有员工处理失败（第 {N}/{Max} 次），{Min} 分钟后整批重试；事件保留，不会丢失",
+                            partialFailures, MaxPartialFailureAttempts, delay.TotalMinutes);
+                    else
+                        _logger.LogWarning("本批事件未处理成功（第 {N} 次），{Min} 分钟后重试；事件保留，不会丢失", batchFailures, delay.TotalMinutes);
                 }
             }
 
@@ -345,7 +363,12 @@ public sealed class EventListenerWorker : BackgroundService
         }
     }
 
-    private enum BatchOutcome { Done, Retry, UseTimeWindow }
+    /// <summary>Done = 确认并推进进度；Retry = 整批失败，退避重试；PartialFailure = 有员工处理失败，退避重试有限次；
+    /// UseTimeWindow = 按 userId 查询不可用，改用时间窗回查。</summary>
+    private enum BatchOutcome { Done, Retry, UseTimeWindow, PartialFailure }
+
+    /// <summary>部分失败最多处理几次（含第一次）：3 次 ≈ 首次 + 1 分钟 + 2 分钟后的两次重试。</summary>
+    private const int MaxPartialFailureAttempts = 3;
 
     /// <summary>触发一次事件同步。</summary>
     private async Task<BatchOutcome> ProcessBatchAsync(PendingBatch batch, bool byId, TimeSpan lookback,
@@ -403,7 +426,20 @@ public sealed class EventListenerWorker : BackgroundService
 
         if (request.IncludeEmployees && result.EmployeesFetched == 0)
             _logger.LogWarning("本批有员工事件，但北森没有返回对应员工（可能是北森写入延迟，或变更不涉及员工主数据）；每日全量同步会兜底");
+
+        // 有员工处理失败（如离职账号禁用失败）：不能直接确认，否则要等每日全量才会再处理
+        if (result.Failures > 0) return BatchOutcome.PartialFailure;
         return BatchOutcome.Done;
+    }
+
+    private Task ReportGaveUpAsync(PendingBatch batch, int attempts, CancellationToken ct)
+    {
+        _logger.LogError("本批事件（序号 {From}~{To}）已处理 {N} 次仍有员工失败，放弃重试并推进进度；失败的员工由每日全量同步再处理，请查看上面的失败原因",
+            batch.FirstSeq, batch.LastSeq, attempts);
+        var r = new SyncResult();
+        r.AddEvent(SyncEventLevel.Warning, SyncEventCategory.EventBatchGaveUp, $"seq:{batch.FirstSeq}-{batch.LastSeq}", "事件监听",
+            $"序号 {batch.FirstSeq}~{batch.LastSeq} 的事件处理 {attempts} 次仍有员工失败，已放弃重试，交由每日全量同步处理。失败明细见之前的「处理失败」告警或 logs/bstoad-listen-*.log。");
+        return _alerts.NotifyAsync(r, null, ct, "事件监听");
     }
 
     /// <summary>内存自检：超限时告警并退出（退出码 1），由计划任务在 5 分钟内重新拉起；未处理的事件不会丢。</summary>
